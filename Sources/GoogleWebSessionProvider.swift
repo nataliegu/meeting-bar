@@ -239,13 +239,7 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
             return
         }
 
-        if currentURL.contains("calendar.google.com/calendar/") && !currentURL.contains("accounts.google.com") {
-            let todayURL = Self.todayCalendarDayURL()
-            if !currentURL.contains(todayURL.path) {
-                webView.load(URLRequest(url: todayURL))
-                return
-            }
-
+        if currentURL.contains("calendar.google.com/calendar") && !currentURL.contains("accounts.google.com") {
             Task {
                 let isMarketingPage = (try? await webView.evaluateJavaScript("document.title.includes('Easier Time Management') && !document.querySelector('[role=\"main\"], [data-eventid]')")) as? Bool ?? false
                 if isMarketingPage {
@@ -259,7 +253,7 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
                 bannerLabel?.textColor = .systemGreen
 
                 // Wait briefly for Google Calendar's SPA event chips to finish rendering
-                try? await Task.sleep(nanoseconds: 2_200_000_000)
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
                 await extractEventsFromLoadedPage()
             }
         } else if currentURL.contains("accounts.google.com") {
@@ -311,13 +305,14 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
         let currentURL = webView.url?.absoluteString ?? ""
         let needsDayNavigation = forceNavigateToToday
             || lastSyncedDayKey != todayKey
-            || !currentURL.contains(todayURL.path)
+            || !currentURL.contains("calendar.google.com/calendar")
             || Date().timeIntervalSince(lastPageReloadDate) > 300
 
         if needsDayNavigation {
             lastPageReloadDate = Date()
             webView.load(URLRequest(url: todayURL))
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            await extractEventsFromLoadedPage()
         } else {
             await extractEventsFromLoadedPage()
         }
@@ -344,8 +339,10 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
             function parseRange(text) {
                 if (!text) return null;
                 const clean = text.replace(/\\u2013|\\u2014/g, '-').replace(/\\s+to\\s+/gi, ' - ');
+                // Require at least one colon or am/pm so date ranges like "6 - 10 Dec" are not mistaken for times
                 const rangeMatch = clean.match(/(\\d{1,2}(?::\\d{2})?\\s*(?:am|pm)?)\\s*-\\s*(\\d{1,2}(?::\\d{2})?\\s*(?:am|pm)?)/i);
                 if (!rangeMatch) return null;
+                if (!rangeMatch[0].includes(':') && !/(am|pm)/i.test(rangeMatch[0])) return null;
                 let startRaw = rangeMatch[1].trim();
                 let endRaw = rangeMatch[2].trim();
                 const endHasAmPm = /(am|pm)/i.exec(endRaw);
@@ -385,7 +382,7 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
 
             for (const chip of chips) {
                 const evId = chip.getAttribute('data-eventid');
-                if (!evId || seenIds.has(evId)) continue;
+                if (!evId || seenIds.has(evId) || evId.startsWith('_WL_')) continue;
                 seenIds.add(evId);
 
                 const rawText = (chip.getAttribute('aria-label') || chip.innerText || '').trim();
@@ -424,29 +421,32 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
                     }
                 }
 
-                try {
-                    chip.click();
-                    await sleep(180);
-                    const dialog = document.querySelector('[role="dialog"]');
-                    if (dialog) {
-                        const links = Array.from(dialog.querySelectorAll('a[href]')).map(a => a.href);
-                        for (const href of links) {
-                            if (/meet\\.google\\.com|zoom\\.us|zoom\\.com|teams\\.microsoft\\.com|webex\\.com|tuple\\.app|around\\.co/i.test(href)) {
-                                joinURL = href;
-                                break;
-                            }
-                        }
-                        const dialogLines = (dialog.innerText || '').split('\\n').map(l => l.trim()).filter(Boolean);
-                        for (const dl of dialogLines) {
-                            if (!room && /room|floor|bldg|building|hq|conf|office/i.test(dl) && dl !== title && dl.length < 90) {
-                                room = dl;
-                            }
-                        }
-                        const closeBtn = dialog.querySelector('[aria-label*="Close"], [data-idom-class*="close"]');
-                        if (closeBtn) closeBtn.click();
-                        else document.body.click();
-                        await sleep(60);
+                // Verify if rawText has an explicit single date (e.g. "December 8, 2026") that is NOT today
+                const now = new Date();
+                const monthLong = now.toLocaleString('en-US', { month: 'long' });
+                const dayNum = now.getDate();
+                const yearNum = now.getFullYear();
+                const explicitDateMatch = rawText.match(new RegExp('(' + monthLong + '\\s+(\\d{1,2}),\\s*' + yearNum + ')', 'i'));
+                if (!isAllDay && explicitDateMatch) {
+                    const chipDay = parseInt(explicitDateMatch[2], 10);
+                    if (chipDay !== dayNum) {
+                        continue;
                     }
+                }
+
+                try {
+                    const clickTarget = chip.querySelector('[role="button"]') || chip;
+                    clickTarget.click();
+                    await sleep(220);
+                    const links = Array.from(document.querySelectorAll('a[href]')).filter(a => a.offsetParent !== null).map(a => a.href);
+                    for (const href of links) {
+                        if (/meet\\.google\\.com|zoom\\.us|zoom\\.com|teams\\.microsoft\\.com|webex\\.com|tuple\\.app|around\\.co/i.test(href)) {
+                            joinURL = href;
+                            break;
+                        }
+                    }
+                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+                    await sleep(60);
                 } catch (e) {}
 
                 results.push({
@@ -488,14 +488,6 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
             let cal = Calendar.current
             let startOfToday = cal.startOfDay(for: Date())
             let todayURL = Self.todayCalendarDayURL()
-
-            // Verify the webView is actually on today's date path (not yesterday's)
-            if let currentPath = webView.url?.path,
-               currentPath.contains("/r/day/"),
-               !currentPath.hasSuffix(todayURL.path) {
-                webView.load(URLRequest(url: todayURL))
-                return
-            }
 
             var built: [MeetingEvent] = []
             for item in payload.events {

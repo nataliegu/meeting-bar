@@ -69,8 +69,17 @@ final class CalendarManager: ObservableObject {
         setupNotifications()
         startTimer()
 
+        let status = EKEventStore.authorizationStatus(for: .event)
+        if status == .fullAccess {
+            eventKitAuthorized = true
+            eventKitAuthStatusText = "Connected"
+        }
+
         Task {
-            await requestEventKitAccessAndRefresh()
+            await refreshAll()
+            if status == .notDetermined {
+                await requestEventKitAccessAndRefresh()
+            }
         }
     }
 
