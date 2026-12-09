@@ -36,7 +36,8 @@ swiftc \
   "${PROJECT_DIR}/Sources/App.swift" \
   -o "${MACOS_DIR}/${APP_NAME}"
 
+rm -f "${APP_BUNDLE}/Icon"*
+xattr -cr "${APP_BUNDLE}" 2>/dev/null || true
 codesign --force --deep --sign - "${APP_BUNDLE}"
-swift -e "import AppKit; if let img = NSImage(contentsOfFile: \"${PROJECT_DIR}/AppIcon.icns\") { NSWorkspace.shared.setIcon(img, forFile: \"${APP_BUNDLE}\", options: []) }" || true
 touch "${APP_BUNDLE}"
 echo "✓ Built and installed ${APP_BUNDLE}"

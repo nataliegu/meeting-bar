@@ -37,12 +37,31 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
     private var signInWindow: NSWindow?
     private var bannerLabel: NSTextField?
     private var cachedEvents: [MeetingEvent] = []
+    private var lastSyncedDayKey: String = ""
+    private var lastPageReloadDate: Date = .distantPast
     private let defaults = UserDefaults.standard
     private let connectedKey = "google_web_session_connected"
     private let emailKey = "google_web_session_email"
 
-    private let directSignInURL = URL(string: "https://accounts.google.com/ServiceLogin?service=cl&passive=true&continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fu%2F0%2Fr%2Fday&followup=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fu%2F0%2Fr%2Fday")!
-    private let calendarDayURL = URL(string: "https://calendar.google.com/calendar/u/0/r/day")!
+    private static func currentDayKey() -> String {
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.year, .month, .day], from: Date())
+        return "\(comps.year ?? 0)-\(comps.month ?? 0)-\(comps.day ?? 0)"
+    }
+
+    private static func todayCalendarDayURL() -> URL {
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.year, .month, .day], from: Date())
+        let y = comps.year ?? 2026
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        return URL(string: "https://calendar.google.com/calendar/u/0/r/day/\(y)/\(m)/\(d)")!
+    }
+
+    private var directSignInURL: URL {
+        let cont = Self.todayCalendarDayURL().absoluteString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fu%2F0%2Fr%2Fday"
+        return URL(string: "https://accounts.google.com/ServiceLogin?service=cl&passive=true&continue=\(cont)&followup=\(cont)")!
+    }
 
     override init() {
         super.init()
@@ -132,7 +151,7 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
         NSApp.activate(ignoringOtherApps: true)
 
         // Go directly to Google's ServiceLogin endpoint so the user never gets stuck on the marketing landing page
-        let targetURL = isConnected ? calendarDayURL : directSignInURL
+        let targetURL = isConnected ? Self.todayCalendarDayURL() : directSignInURL
         webView.load(URLRequest(url: targetURL))
     }
 
@@ -221,6 +240,12 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
         }
 
         if currentURL.contains("calendar.google.com/calendar/") && !currentURL.contains("accounts.google.com") {
+            let todayURL = Self.todayCalendarDayURL()
+            if !currentURL.contains(todayURL.path) {
+                webView.load(URLRequest(url: todayURL))
+                return
+            }
+
             Task {
                 let isMarketingPage = (try? await webView.evaluateJavaScript("document.title.includes('Easier Time Management') && !document.querySelector('[role=\"main\"], [data-eventid]')")) as? Bool ?? false
                 if isMarketingPage {
@@ -261,24 +286,37 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
 
     func fetchEvents() async -> [MeetingEvent] {
         guard isConnected else { return [] }
-        if cachedEvents.isEmpty {
-            await syncEventsFromWebView()
+        let todayKey = Self.currentDayKey()
+        if lastSyncedDayKey != todayKey {
+            // Day changed! Discard yesterday's cached events immediately and force fresh sync for today
+            cachedEvents = []
+            await syncEventsFromWebView(forceNavigateToToday: true)
+        } else if cachedEvents.isEmpty {
+            await syncEventsFromWebView(forceNavigateToToday: true)
         } else {
             Task {
-                await syncEventsFromWebView()
+                await syncEventsFromWebView(forceNavigateToToday: false)
             }
         }
         return cachedEvents
     }
 
-    func syncEventsFromWebView() async {
+    func syncEventsFromWebView(forceNavigateToToday: Bool = false) async {
         guard isConnected, !isSyncing else { return }
         isSyncing = true
         defer { isSyncing = false }
 
+        let todayURL = Self.todayCalendarDayURL()
+        let todayKey = Self.currentDayKey()
         let currentURL = webView.url?.absoluteString ?? ""
-        if !currentURL.contains("calendar.google.com/calendar") {
-            webView.load(URLRequest(url: calendarDayURL))
+        let needsDayNavigation = forceNavigateToToday
+            || lastSyncedDayKey != todayKey
+            || !currentURL.contains(todayURL.path)
+            || Date().timeIntervalSince(lastPageReloadDate) > 300
+
+        if needsDayNavigation {
+            lastPageReloadDate = Date()
+            webView.load(URLRequest(url: todayURL))
             try? await Task.sleep(nanoseconds: 3_500_000_000)
         } else {
             await extractEventsFromLoadedPage()
@@ -449,6 +487,15 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
 
             let cal = Calendar.current
             let startOfToday = cal.startOfDay(for: Date())
+            let todayURL = Self.todayCalendarDayURL()
+
+            // Verify the webView is actually on today's date path (not yesterday's)
+            if let currentPath = webView.url?.path,
+               currentPath.contains("/r/day/"),
+               !currentPath.hasSuffix(todayURL.path) {
+                webView.load(URLRequest(url: todayURL))
+                return
+            }
 
             var built: [MeetingEvent] = []
             for item in payload.events {
@@ -458,14 +505,14 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
 
                 built.append(
                     MeetingEvent(
-                        id: "gweb-\(item.id)",
+                        id: "gweb-\(Self.currentDayKey())-\(item.id)",
                         title: item.title,
                         startDate: start,
                         endDate: end,
                         isAllDay: item.isAllDay,
                         rawLocation: item.room,
                         rawNotes: item.notes,
-                        eventURL: calendarDayURL,
+                        eventURL: todayURL,
                         calendarTitle: connectedEmail ?? "Google Calendar",
                         calendarColor: NSColor.systemBlue,
                         sourceType: .googleOAuth,
@@ -474,6 +521,7 @@ final class GoogleWebSessionProvider: NSObject, ObservableObject, WKNavigationDe
                 )
             }
 
+            self.lastSyncedDayKey = Self.currentDayKey()
             self.cachedEvents = built
             self.bannerLabel?.stringValue = "✓ Synced \(built.count) event(s) from \(connectedEmail ?? "Google Calendar")! Click Done to close."
             self.onEventsUpdated?()

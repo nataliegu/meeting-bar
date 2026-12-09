@@ -673,7 +673,7 @@ struct PopoverView: View {
                         if googleWebSession.isConnected {
                             Button("Sync Now") {
                                 Task {
-                                    await googleWebSession.syncEventsFromWebView()
+                                    await googleWebSession.syncEventsFromWebView(forceNavigateToToday: true)
                                     await manager.refreshAll()
                                 }
                             }

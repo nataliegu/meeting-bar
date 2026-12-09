@@ -96,6 +96,17 @@ final class CalendarManager: ObservableObject {
                 await self.refreshAll()
             }
         }
+
+        NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            Task { @MainActor in
+                await self.refreshAll()
+            }
+        }
     }
 
     private func startTimer() {
